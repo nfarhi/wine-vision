@@ -11,9 +11,27 @@ type EvidenceItem = { title: string; url: string; snippet: string };
 
 const MODEL = process.env.OPENAI_MODEL || "gpt-6-luna";
 const GROUNDING_MODEL = process.env.OPENAI_GROUNDING_MODEL || MODEL;
-const TAVILY_TIMEOUT_MS = 2500;
+const TAVILY_TIMEOUT_MS = 4500;
 const CACHE_TTL_MS = 30 * 60 * 1000;
 const CACHE_MAX_ENTRIES = 100;
+
+const PRICE_DOMAINS = [
+  "wine-searcher.com",
+  "vivino.com",
+  "thewinesociety.com",
+  "berrybros.com",
+  "bbr.com",
+  "majestic.co.uk",
+  "waitrosecellar.com",
+  "vinatis.co.uk",
+  "vinissimus.co.uk",
+  "wine.com",
+  "totalwine.com",
+  "klwines.com",
+];
+
+const PRICE_SIGNAL_RE =
+  /([£$€]\s*\d[\d,]*(?:\.\d{1,2})?|\b(?:GBP|USD|EUR)\s*\d[\d,]*|\d[\d,]*\s*(?:GBP|USD|EUR)\b|\bprice\b[^.\n]{0,25}\d{2,})/i;
 
 let cachedClient: { apiKey: string; client: OpenAI } | null = null;
 const responseCache = new Map<string, { expiresAt: number; data: Record<string, unknown> }>();
@@ -110,26 +128,36 @@ For colour, use WSET Level 2 colour terms: white (lemon, gold, amber, brown); re
 For noseIntensity use light, medium or pronounced. For alcohol use low, medium or high; also return numeric percentage in abv when known.
 Keep tasting notes succinct. Include 'aromasAndFlavours' (primary/secondary/tertiary).
 Provide grapes as [{ variety, percent|null }] summing ≈100 when known.
-If web evidence is provided, ground priceEstimate (GBP UK/EU retail for this vintage where possible), drinkWindow (with one-line decant note), and 0-5 'sources' (title+url) in that evidence.`;
+If web evidence is provided, extract numeric retail priceEstimate.low and priceEstimate.high from the evidence (prefer GBP; if evidence is in USD/EUR, either convert to approximate GBP or set currency accordingly), set drinkWindow (with one-line decant note), and include 0-5 'sources' (title+url).`;
 
-const SYSTEM_PROMPT_GROUNDED_PATCH = `You are a sommelier grounding price and drink window in provided UK/EU web evidence.
+const SYSTEM_PROMPT_GROUNDED_PATCH = `You are a sommelier grounding wine retail price and drink window in provided web evidence.
 Return ONLY valid JSON matching this compact patch schema (do NOT repeat other fields):
 ${PATCH_SCHEMA_STR}
-Use the evidence to estimate typical retail price for this vintage (currency GBP where possible), realistic drinkWindow + one-line decant recommendation, and 0-5 'sources' (title+url) actually used. If price is weakly supported, set confidence="low" and explain briefly in priceEstimate.note.`;
+Extract numeric retail priceEstimate.low and priceEstimate.high directly from the evidence whenever prices appear (prefer GBP; if evidence is in USD or EUR, convert to approximate GBP or set currency to "USD"/"EUR" to match).
+Set confidence="high" for an exact vintage match, "medium" for a nearby vintage or single retailer, and "low" only if no retail price was found (explain briefly in priceEstimate.note).
+Also refine drinkWindow + one-line decant recommendation, and include 0-5 'sources' (title+url) actually used.`;
 
-async function fetchTavilyEvidence(query: string, tavilyKey?: string): Promise<EvidenceItem[]> {
-  if (!tavilyKey || !query) return [];
+async function runTavilySearch(
+  query: string,
+  tavilyKey: string,
+  options?: { includeDomains?: string[]; searchDepth?: "basic" | "advanced"; maxResults?: number }
+): Promise<EvidenceItem[]> {
   try {
+    const body: Record<string, unknown> = {
+      api_key: tavilyKey,
+      query,
+      include_answer: false,
+      max_results: options?.maxResults ?? 4,
+      search_depth: options?.searchDepth ?? "basic",
+    };
+    if (options?.includeDomains?.length) {
+      body.include_domains = options.includeDomains;
+    }
+
     const searchRes = await fetch("https://api.tavily.com/search", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        api_key: tavilyKey,
-        query,
-        include_answer: false,
-        max_results: 4,
-        search_depth: "basic",
-      }),
+      body: JSON.stringify(body),
       cache: "no-store",
       signal: AbortSignal.timeout(TAVILY_TIMEOUT_MS),
     });
@@ -144,12 +172,75 @@ async function fetchTavilyEvidence(query: string, tavilyKey?: string): Promise<E
         .map((r) => ({
           title: r.title?.slice(0, 140) || "Result",
           url: r.url as string,
-          snippet: r.content?.slice(0, 400) || "",
+          snippet: r.content?.slice(0, 700) || "",
         })) ?? []
     );
   } catch {
     return [];
   }
+}
+
+function hasPriceSignal(item: EvidenceItem): boolean {
+  return PRICE_SIGNAL_RE.test(`${item.title} ${item.snippet}`);
+}
+
+function mergeAndRankEvidence(batches: EvidenceItem[][], limit = 6): EvidenceItem[] {
+  const seen = new Set<string>();
+  const merged: EvidenceItem[] = [];
+  for (const batch of batches) {
+    for (const item of batch) {
+      if (seen.has(item.url)) continue;
+      seen.add(item.url);
+      merged.push(item);
+    }
+  }
+  merged.sort((a, b) => Number(hasPriceSignal(b)) - Number(hasPriceSignal(a)));
+  return merged.slice(0, limit);
+}
+
+async function fetchPriceEvidenceLoop(
+  exactTerms: string,
+  broadTerms: string,
+  tavilyKey?: string
+): Promise<EvidenceItem[]> {
+  if (!tavilyKey || !exactTerms) return [];
+
+  // Pass 1 (parallel): domain-targeted wine retailers + broad web search, both with "price".
+  const [retailResults, broadResults] = await Promise.all([
+    runTavilySearch(`${exactTerms} price`, tavilyKey, {
+      includeDomains: PRICE_DOMAINS,
+      searchDepth: "basic",
+      maxResults: 4,
+    }),
+    runTavilySearch(`${exactTerms} wine bottle price`, tavilyKey, {
+      searchDepth: "basic",
+      maxResults: 4,
+    }),
+  ]);
+
+  let combined = mergeAndRankEvidence([retailResults, broadResults]);
+  if (combined.some(hasPriceSignal)) return combined;
+
+  // Pass 2 (conditional fallback): only runs when Pass 1 found no explicit price numbers.
+  const fallbackQueries: Promise<EvidenceItem[]>[] = [];
+  if (broadTerms && broadTerms.toLowerCase() !== exactTerms.toLowerCase()) {
+    fallbackQueries.push(
+      runTavilySearch(`${broadTerms} wine price`, tavilyKey, {
+        searchDepth: "basic",
+        maxResults: 4,
+      })
+    );
+  }
+  fallbackQueries.push(
+    runTavilySearch(`${exactTerms} price`, tavilyKey, {
+      searchDepth: "advanced",
+      maxResults: 4,
+    })
+  );
+
+  const fallbackBatches = await Promise.all(fallbackQueries);
+  combined = mergeAndRankEvidence([combined, ...fallbackBatches]);
+  return combined;
 }
 
 async function createJsonCompletion(
@@ -268,10 +359,11 @@ export async function POST(req: Request) {
       return NextResponse.json({ ok: true, data: cached });
     }
 
-    // Fast path for typed wine names: fetch Tavily evidence first (basic, 2.5s cap)
+    // Fast path for typed wine names: run the price search loop first
     // and synthesize everything in a SINGLE LLM call instead of two sequential calls.
     if (!uploadedFile) {
-      const evidence = await fetchTavilyEvidence(buildRetailQuery(wineName), tavilyKey);
+      const broadName = wineName.replace(/\b(19|20)\d{2}\b/g, "").replace(/\s+/g, " ").trim();
+      const evidence = await fetchPriceEvidenceLoop(wineName, broadName, tavilyKey);
       const evidenceBlock =
         evidence.length > 0 ? `\nWeb evidence:\n${JSON.stringify(evidence)}` : "";
       const userPrompt = `Identify the wine named "${wineName}" and fill this JSON schema exactly:${evidenceBlock}\nSchema:\n${JSON_SCHEMA_STR}`;
@@ -307,7 +399,7 @@ export async function POST(req: Request) {
     }
 
     // Image path: run Vision stage 1, stream partial result immediately when supported,
-    // then run fast Tavily + compact patch-only grounding.
+    // then run the parallel price search loop + compact patch-only grounding.
     const base64 = imageBuffer!.toString("base64");
     const mimeType = uploadedFile.type || "image/jpeg";
     const userPrompt1 = `Identify the wine from this label image and fill this JSON schema exactly:\n${JSON_SCHEMA_STR}`;
@@ -345,9 +437,9 @@ export async function POST(req: Request) {
             controller.enqueue(encoder.encode(`${JSON.stringify(obj)}\n`));
           try {
             const parsed1 = await runVisionStage();
-            const q = buildQueryFromLabel(parsed1);
+            const terms = buildTermsFromLabel(parsed1);
 
-            if (!tavilyKey || !q) {
+            if (!tavilyKey || !terms.exact) {
               setCached(cacheKey, parsed1);
               send({ type: "final", data: parsed1 });
               controller.close();
@@ -357,7 +449,7 @@ export async function POST(req: Request) {
             // Deliver stage 1 immediately so the UI renders tasting notes without waiting for search.
             send({ type: "partial", data: parsed1 });
 
-            const evidence = await fetchTavilyEvidence(q, tavilyKey);
+            const evidence = await fetchPriceEvidenceLoop(terms.exact, terms.broad, tavilyKey);
             const finalData =
               evidence.length > 0 ? await groundWithPatch(openai, parsed1, evidence) : parsed1;
 
@@ -381,8 +473,8 @@ export async function POST(req: Request) {
     }
 
     const parsed1 = await runVisionStage();
-    const q = buildQueryFromLabel(parsed1);
-    const evidence = await fetchTavilyEvidence(q, tavilyKey);
+    const terms = buildTermsFromLabel(parsed1);
+    const evidence = await fetchPriceEvidenceLoop(terms.exact, terms.broad, tavilyKey);
     const finalData =
       evidence.length > 0 ? await groundWithPatch(openai, parsed1, evidence) : parsed1;
 
@@ -423,24 +515,32 @@ function parseModelJson(raw: string): Record<string, unknown> | null {
   return null;
 }
 
-function buildRetailQuery(terms: string): string {
-  const cleaned = terms.trim();
-  if (!cleaned) return "";
-  return `${cleaned} price site:wine-searcher.com OR site:thewinesociety.com OR site:berrybros.com OR site:vinatis.co.uk OR site:vinissimus.co.uk OR site:waitrose.com OR site:majestic.co.uk`;
-}
-
-function buildQueryFromLabel(label: Record<string, unknown>): string {
+function buildTermsFromLabel(label: Record<string, unknown>): { exact: string; broad: string } {
   const recognized = (label.recognizedLabel ?? {}) as Record<string, unknown>;
-  const parts = [
-    recognized.producer,
-    recognized.wine,
-    recognized.appellation,
-    recognized.region,
-    recognized.country,
-    recognized.vintage,
-  ]
-    .filter(Boolean)
-    .join(" ");
+  const producer = String(recognized.producer || "").trim();
+  const wine = String(recognized.wine || "").trim();
+  const appellation = String(recognized.appellation || "").trim();
+  const region = String(recognized.region || "").trim();
+  const vintage = recognized.vintage != null ? String(recognized.vintage).trim() : "";
 
-  return buildRetailQuery(parts);
+  const nameParts: string[] = [];
+  if (producer && (!wine || !wine.toLowerCase().includes(producer.toLowerCase()))) {
+    nameParts.push(producer);
+  }
+  if (wine) {
+    nameParts.push(wine);
+  }
+  if (nameParts.length === 0) {
+    if (appellation) nameParts.push(appellation);
+    if (region) nameParts.push(region);
+  } else if (
+    appellation &&
+    !nameParts.join(" ").toLowerCase().includes(appellation.toLowerCase())
+  ) {
+    nameParts.push(appellation);
+  }
+
+  const broad = nameParts.join(" ").trim();
+  const exact = [broad, vintage].filter(Boolean).join(" ").trim();
+  return { exact, broad };
 }
