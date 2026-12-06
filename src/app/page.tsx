@@ -72,7 +72,11 @@ type StreamChunk =
   | { type: "error"; error: string };
 
 const HISTORY_STORAGE_KEY = "wine-vision-history-v1";
-const MAX_HISTORY_ITEMS = 50;
+const MIGRATED_STORAGE_KEY = "wine-vision-neon-migrated-v1";
+const MAX_LOCAL_MIRROR_ITEMS = 50;
+const MAX_CABINET_ITEMS = 200;
+
+type SyncStatus = "syncing" | "synced" | "local" | "offline";
 
 const CURRENCY_SYMBOLS: Record<string, string> = {
   GBP: "£",
@@ -112,6 +116,46 @@ function isSafeHttpUrl(url: string): boolean {
   }
 }
 
+async function fetchWinesFromServer(): Promise<
+  { ok: true; persisted: boolean; wines: WineRecord[] } | { ok: false }
+> {
+  try {
+    const res = await fetch("/api/wines", { cache: "no-store" });
+    if (!res.ok) return { ok: false };
+    const payload = (await res.json()) as {
+      ok?: boolean;
+      persisted?: boolean;
+      wines?: WineRecord[];
+    };
+    if (!payload?.ok) return { ok: false };
+    return {
+      ok: true,
+      persisted: Boolean(payload.persisted),
+      wines: Array.isArray(payload.wines) ? payload.wines : [],
+    };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function buildWineRecord(
+  recordId: string,
+  data: ApiResult,
+  thumbnail: string,
+  existingDate?: string
+): WineRecord {
+  const label = data.recognizedLabel ?? {};
+  return {
+    id: recordId,
+    name: label.wine || "Unidentified wine",
+    producer: label.producer || "",
+    date: existingDate || new Date().toISOString(),
+    price: formatPrice(data.priceEstimate),
+    image: thumbnail,
+    result: data,
+  };
+}
+
 export default function Page() {
   const fileRef = useRef<HTMLInputElement>(null);
   const [preview, setPreview] = useState<string | null>(null);
@@ -119,24 +163,133 @@ export default function Page() {
   const [refining, setRefining] = useState(false);
   const [history, setHistory] = useState<WineRecord[]>([]);
   const [historyLoaded, setHistoryLoaded] = useState(false);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>("syncing");
   const [sort, setSort] = useState<keyof WineRecord>("date");
   const [ascending, setAscending] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [wineName, setWineName] = useState("");
+  const busyRef = useRef(false);
+  const lastSyncRef = useRef(0);
 
   useEffect(() => {
-    try {
-      const saved = window.localStorage.getItem(HISTORY_STORAGE_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed)) setHistory(parsed);
+    busyRef.current = loading || refining;
+  }, [loading, refining]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function loadCabinet() {
+      let localItems: WineRecord[] = [];
+      try {
+        const saved = window.localStorage.getItem(HISTORY_STORAGE_KEY);
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (Array.isArray(parsed)) {
+            localItems = parsed;
+            if (!cancelled) setHistory(localItems);
+          }
+        }
+      } catch {
+        // Ignore storage read errors
+      } finally {
+        if (!cancelled) setHistoryLoaded(true);
       }
-    } catch {
-      // Ignore storage read errors
-    } finally {
-      setHistoryLoaded(true);
+
+      const remote = await fetchWinesFromServer();
+      if (cancelled) return;
+
+      if (!remote.ok) {
+        setSyncStatus("offline");
+        return;
+      }
+
+      if (!remote.persisted) {
+        setSyncStatus("local");
+        return;
+      }
+
+      const remoteWines = remote.wines;
+      let alreadyMigrated = false;
+      try {
+        alreadyMigrated = window.localStorage.getItem(MIGRATED_STORAGE_KEY) === "1";
+      } catch {
+        alreadyMigrated = false;
+      }
+
+      if (!alreadyMigrated) {
+        const remoteIds = new Set(remoteWines.map((item) => item.id));
+        const toUpload = localItems.filter((item) => !remoteIds.has(item.id));
+        let migrationOk = toUpload.length === 0;
+
+        if (toUpload.length > 0) {
+          try {
+            const saveRes = await fetch("/api/wines", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ wines: toUpload }),
+            });
+            migrationOk = saveRes.ok;
+          } catch {
+            migrationOk = false;
+          }
+        }
+
+        if (migrationOk) {
+          try {
+            window.localStorage.setItem(MIGRATED_STORAGE_KEY, "1");
+          } catch {
+            // Ignore storage write errors
+          }
+        }
+
+        const seen = new Set<string>();
+        const merged = [...remoteWines, ...toUpload]
+          .filter((item) => {
+            if (seen.has(item.id)) return false;
+            seen.add(item.id);
+            return true;
+          })
+          .sort((a, b) => (a.date < b.date ? 1 : a.date > b.date ? -1 : 0))
+          .slice(0, MAX_CABINET_ITEMS);
+
+        if (!cancelled) setHistory(merged);
+      } else if (!cancelled) {
+        setHistory(remoteWines);
+      }
+
+      if (!cancelled) {
+        lastSyncRef.current = Date.now();
+        setSyncStatus("synced");
+      }
     }
+
+    void loadCabinet();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    function handleResume() {
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      if (busyRef.current || Date.now() - lastSyncRef.current < 5000) return;
+
+      void (async () => {
+        const remote = await fetchWinesFromServer();
+        if (!remote.ok || !remote.persisted || busyRef.current) return;
+        setHistory(remote.wines);
+        lastSyncRef.current = Date.now();
+        setSyncStatus("synced");
+      })();
+    }
+
+    window.addEventListener("focus", handleResume);
+    document.addEventListener("visibilitychange", handleResume);
+    return () => {
+      window.removeEventListener("focus", handleResume);
+      document.removeEventListener("visibilitychange", handleResume);
+    };
   }, []);
 
   useEffect(() => {
@@ -144,7 +297,7 @@ export default function Page() {
     try {
       window.localStorage.setItem(
         HISTORY_STORAGE_KEY,
-        JSON.stringify(history.slice(0, MAX_HISTORY_ITEMS))
+        JSON.stringify(history.slice(0, MAX_LOCAL_MIRROR_ITEMS))
       );
     } catch {
       // Ignore storage quota errors
@@ -178,25 +331,73 @@ export default function Page() {
     fileRef.current?.click();
   }
 
-  function upsertHistoryRecord(recordId: string, data: ApiResult, thumbnail: string) {
-    const label = data.recognizedLabel ?? {};
-    const record: WineRecord = {
-      id: recordId,
-      name: label.wine || "Unidentified wine",
-      producer: label.producer || "",
-      date: new Date().toISOString(),
-      price: formatPrice(data.priceEstimate),
-      image: thumbnail,
-      result: data,
-    };
-
+  function upsertHistoryRecord(record: WineRecord) {
     setHistory((items) => {
-      const exists = items.some((item) => item.id === recordId);
+      const exists = items.some((item) => item.id === record.id);
       if (exists) {
-        return items.map((item) => (item.id === recordId ? { ...record, date: item.date } : item));
+        return items.map((item) =>
+          item.id === record.id ? { ...record, date: item.date } : item
+        );
       }
-      return [record, ...items].slice(0, MAX_HISTORY_ITEMS);
+      return [record, ...items].slice(0, MAX_CABINET_ITEMS);
     });
+  }
+
+  async function persistWine(record: WineRecord): Promise<void> {
+    try {
+      const res = await fetch("/api/wines", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ wine: record }),
+      });
+      if (!res.ok) return;
+      const payload = (await res.json()) as { persisted?: boolean };
+      if (payload?.persisted) {
+        lastSyncRef.current = Date.now();
+        setSyncStatus("synced");
+      }
+    } catch {
+      // Keep local mirror if transient save fails
+    }
+  }
+
+  async function refreshCabinet() {
+    setSyncStatus("syncing");
+    const remote = await fetchWinesFromServer();
+    if (!remote.ok) {
+      setSyncStatus("offline");
+      return;
+    }
+    if (!remote.persisted) {
+      setSyncStatus("local");
+      return;
+    }
+    setHistory(remote.wines);
+    lastSyncRef.current = Date.now();
+    setSyncStatus("synced");
+  }
+
+  async function removeWine(wineId: string) {
+    const previous = history;
+    setHistory((items) => items.filter((item) => item.id !== wineId));
+    try {
+      const res = await fetch(`/api/wines?id=${encodeURIComponent(wineId)}`, {
+        method: "DELETE",
+      });
+      if (!res.ok) {
+        setHistory(previous);
+        setError("Couldn't remove wine from your synced cabinet.");
+        return;
+      }
+      const payload = (await res.json()) as { persisted?: boolean };
+      if (payload?.persisted) {
+        lastSyncRef.current = Date.now();
+        setSyncStatus("synced");
+      }
+    } catch {
+      setHistory(previous);
+      setError("Couldn't reach the server to remove that wine.");
+    }
   }
 
   async function onSubmit(event: FormEvent) {
@@ -212,6 +413,9 @@ export default function Page() {
     setRefining(false);
     setError(null);
     setResult(null);
+
+    let latestRecord: WineRecord | null = null;
+    let finalSaved = false;
 
     try {
       const form = new FormData();
@@ -260,15 +464,21 @@ export default function Page() {
             throw new Error(chunk.error || "Analysis failed.");
           }
           if (chunk.type === "partial") {
+            const record = buildWineRecord(recordId, chunk.data, thumbnail);
+            latestRecord = record;
             setResult(chunk.data);
             setRefining(true);
             setLoading(false);
-            upsertHistoryRecord(recordId, chunk.data, thumbnail);
+            upsertHistoryRecord(record);
           } else if (chunk.type === "final") {
+            const record = buildWineRecord(recordId, chunk.data, thumbnail, latestRecord?.date);
+            latestRecord = record;
+            finalSaved = true;
             setResult(chunk.data);
             setRefining(false);
             setLoading(false);
-            upsertHistoryRecord(recordId, chunk.data, thumbnail);
+            upsertHistoryRecord(record);
+            void persistWine(record);
           }
         };
 
@@ -281,14 +491,26 @@ export default function Page() {
           for (const line of lines) handleLine(line);
         }
         if (buffer.trim()) handleLine(buffer);
+
+        if (latestRecord && !finalSaved) {
+          finalSaved = true;
+          void persistWine(latestRecord);
+        }
       } else {
         const text = await response.text();
         const payload = text ? JSON.parse(text) : null;
         const data = payload?.data as ApiResult;
+        const record = buildWineRecord(recordId, data, thumbnail);
+        latestRecord = record;
+        finalSaved = true;
         setResult(data);
-        upsertHistoryRecord(recordId, data, thumbnail);
+        upsertHistoryRecord(record);
+        void persistWine(record);
       }
     } catch (caught) {
+      if (latestRecord && !finalSaved) {
+        void persistWine(latestRecord);
+      }
       setError(
         caught instanceof Error ? caught.message : "Something went wrong while analyzing the wine."
       );
@@ -327,8 +549,33 @@ export default function Page() {
               indicative retail value.
             </p>
           </div>
-          <div className="hidden rounded-full border border-[#ddd7cc] bg-white px-4 py-2 text-xs text-[#716d64] sm:block">
-            {history.length} {history.length === 1 ? "bottle" : "bottles"} logged
+          <div className="hidden items-center gap-2.5 rounded-full border border-[#ddd7cc] bg-white px-4 py-2 text-xs text-[#716d64] sm:flex">
+            <span>
+              {history.length} {history.length === 1 ? "bottle" : "bottles"} logged
+            </span>
+            <span className="h-3 w-px bg-[#e4ded4]" />
+            <span className="inline-flex items-center gap-1.5">
+              <span
+                className={`size-2 rounded-full ${
+                  syncStatus === "synced"
+                    ? "bg-emerald-600"
+                    : syncStatus === "syncing"
+                      ? "bg-amber-500"
+                      : syncStatus === "offline"
+                        ? "bg-rose-500"
+                        : "bg-[#b0a89c]"
+                }`}
+              />
+              <span>
+                {syncStatus === "synced"
+                  ? "Synced"
+                  : syncStatus === "syncing"
+                    ? "Syncing…"
+                    : syncStatus === "offline"
+                      ? "Offline"
+                      : "Local only"}
+              </span>
+            </span>
           </div>
         </header>
 
@@ -432,19 +679,32 @@ export default function Page() {
         </section>
 
         <section className="mt-16">
-          <div className="mb-5 flex items-end justify-between">
+          <div className="mb-5 flex flex-wrap items-end justify-between gap-4">
             <div>
               <p className="text-xs font-semibold uppercase tracking-[0.24em] text-[#9b5b3d]">
                 The collection
               </p>
               <h2 className="mt-2 font-serif text-3xl">Searched Wines</h2>
             </div>
-            <span className="text-xs text-[#898277]">Select a column to sort · Click a row to view</span>
+            <div className="flex items-center gap-3">
+              <span className="text-xs text-[#898277]">
+                Select a column to sort · Click a row to view
+              </span>
+              {syncStatus !== "local" && (
+                <button
+                  type="button"
+                  onClick={() => void refreshCabinet()}
+                  className="rounded-full border border-[#ded8cd] bg-white px-3 py-1 text-xs font-medium text-[#716d64] transition hover:border-[#9b5b3d] hover:text-[#9b5b3d]"
+                >
+                  Refresh
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="overflow-hidden rounded-3xl border border-[#ded8cd] bg-white">
             <div className="overflow-x-auto">
-              <table className="w-full min-w-[620px] text-left text-sm">
+              <table className="w-full min-w-[660px] text-left text-sm">
                 <thead className="border-b border-[#eee9e1] bg-[#fcfbf8] text-xs uppercase tracking-wider text-[#898277]">
                   <tr>
                     {(
@@ -466,6 +726,7 @@ export default function Page() {
                         </button>
                       </th>
                     ))}
+                    <th className="w-16 px-4 py-4 text-right font-medium" aria-label="Actions" />
                   </tr>
                 </thead>
                 <tbody>
@@ -500,11 +761,24 @@ export default function Page() {
                           })}
                         </td>
                         <td className="px-5 py-3 font-medium">{wine.price}</td>
+                        <td className="px-4 py-3 text-right">
+                          <button
+                            type="button"
+                            aria-label={`Remove ${wine.name}`}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              void removeWine(wine.id);
+                            }}
+                            className="inline-flex size-8 items-center justify-center rounded-full text-base text-[#9b958b] transition hover:bg-[#f3e5dc] hover:text-[#9b5b3d]"
+                          >
+                            ×
+                          </button>
+                        </td>
                       </tr>
                     ))
                   ) : (
                     <tr>
-                      <td colSpan={4} className="px-6 py-14 text-center text-sm text-[#898277]">
+                      <td colSpan={5} className="px-6 py-14 text-center text-sm text-[#898277]">
                         No wines yet. Your analyzed labels will be saved here.
                       </td>
                     </tr>
