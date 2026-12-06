@@ -78,31 +78,49 @@ const MAX_CABINET_ITEMS = 200;
 
 type SyncStatus = "syncing" | "synced" | "local" | "offline";
 
-const CURRENCY_SYMBOLS: Record<string, string> = {
-  GBP: "£",
-  EUR: "€",
-  USD: "$",
-  AUD: "A$",
-  CAD: "C$",
-  CHF: "CHF ",
+const TO_GBP_RATES: Record<string, number> = {
+  GBP: 1,
+  "£": 1,
+  "UK£": 1,
+  EUR: 0.85,
+  "€": 0.85,
+  USD: 0.78,
+  "$": 0.78,
+  "US$": 0.78,
+  AUD: 0.5,
+  "A$": 0.5,
+  CAD: 0.56,
+  "C$": 0.56,
+  CHF: 0.89,
+  NZD: 0.46,
+  "NZ$": 0.46,
+  ZAR: 0.043,
+  JPY: 0.0052,
+  "¥": 0.0052,
 };
 
+function getAverageGbpPrice(price?: PriceEstimate): number | null {
+  const low = typeof price?.low === "number" && Number.isFinite(price.low) ? price.low : null;
+  const high = typeof price?.high === "number" && Number.isFinite(price.high) ? price.high : null;
+  if (low == null && high == null) return null;
+  const avg = low != null && high != null ? (low + high) / 2 : (low ?? high ?? 0);
+  const rawCurrency = (price?.currency || "GBP").trim().toUpperCase();
+  const rate = TO_GBP_RATES[rawCurrency] ?? 1;
+  return Math.round(avg * rate);
+}
+
 function formatPrice(price?: PriceEstimate): string {
-  if (!price || (price.low == null && price.high == null)) return "Not available";
-  const rawCurrency = (price.currency || "GBP").trim().toUpperCase();
-  const symbol = CURRENCY_SYMBOLS[rawCurrency] ?? (rawCurrency.length === 1 ? rawCurrency : `${rawCurrency} `);
-  if (price.low != null && price.high != null) {
-    return price.low === price.high ? `${symbol}${price.low}` : `${symbol}${price.low}–${price.high}`;
-  }
-  const value = price.low ?? price.high;
-  return `${symbol}${value}`;
+  const gbp = getAverageGbpPrice(price);
+  return gbp == null ? "Not available" : `£${gbp}`;
 }
 
 function formatDrinkWindow(dw?: DrinkWindow): string {
   if (!dw) return "—";
-  const range = dw.from && dw.to ? `${dw.from}–${dw.to}` : dw.from || dw.to || "";
+  const range =
+    dw.from && dw.to
+      ? `${dw.from}–${dw.to}`
+      : dw.from || dw.to || (dw.peakFrom && dw.peakTo ? `${dw.peakFrom}–${dw.peakTo}` : "");
   if (range) return range;
-  if (dw.peakFrom && dw.peakTo) return `Peak ${dw.peakFrom}–${dw.peakTo}`;
   if (dw.drinkNow) return "Drink now";
   return "—";
 }
@@ -530,6 +548,11 @@ export default function Page() {
   }
 
   const sortedHistory = [...history].sort((a, b) => {
+    if (sort === "price") {
+      const leftPrice = getAverageGbpPrice(a.result?.priceEstimate) ?? -1;
+      const rightPrice = getAverageGbpPrice(b.result?.priceEstimate) ?? -1;
+      return (leftPrice > rightPrice ? 1 : leftPrice < rightPrice ? -1 : 0) * (ascending ? 1 : -1);
+    }
     const left = String(a[sort]);
     const right = String(b[sort]);
     return (left > right ? 1 : left < right ? -1 : 0) * (ascending ? 1 : -1);
@@ -760,7 +783,11 @@ export default function Page() {
                             year: "numeric",
                           })}
                         </td>
-                        <td className="px-5 py-3 font-medium">{wine.price}</td>
+                        <td className="px-5 py-3 font-medium">
+                          {wine.result?.priceEstimate
+                            ? formatPrice(wine.result.priceEstimate)
+                            : wine.price}
+                        </td>
                         <td className="px-4 py-3 text-right">
                           <button
                             type="button"
@@ -817,17 +844,33 @@ function ResultCard({ data, refining }: { data: ApiResult; refining?: boolean })
     .filter(Boolean)
     .join(" · ");
 
-  const compactNote = (value?: string | string[]) =>
-    Array.isArray(value) ? value.slice(0, 3).join(" · ") : value;
-
   const regionDisplay =
     [label.appellation, label.region, label.country].filter(Boolean).slice(0, 2).join(", ") || "—";
+
+  const subtitle = [
+    regionDisplay !== "—" ? regionDisplay : "",
+    label.vintage ? String(label.vintage) : "",
+  ]
+    .filter(Boolean)
+    .join(" · ");
+
+  const isLowPriceConfidence =
+    getAverageGbpPrice(price) != null && price.confidence?.trim().toLowerCase() === "low";
+
+  const pills: Array<{ label: string; value: string; subtext?: string }> = [
+    {
+      label: "Price",
+      value: formatPrice(price),
+      subtext: isLowPriceConfidence ? "Low conf" : undefined,
+    },
+    { label: "Drink window", value: formatDrinkWindow(dw) },
+    { label: "Grape", value: grapes || "—" },
+    { label: "Alcohol", value: data.abv != null ? `${data.abv}% ABV` : "—" },
+  ];
 
   const fields: Array<[string, string | undefined]> = [
     ["Colour", wset.colour],
     ["Nose intensity", wset.noseIntensity],
-    ["Nose", compactNote(notes.nose)],
-    ["Palate", compactNote(notes.palate)],
     ["Sweetness", wset.sweetness],
     ["Acidity", wset.acidity],
     ["Tannin", wset.tannin],
@@ -850,10 +893,7 @@ function ResultCard({ data, refining }: { data: ApiResult; refining?: boolean })
             {label.producer || "Latest reading"}
           </p>
           <h2 className="mt-2 font-serif text-3xl">{label.wine || "Unidentified wine"}</h2>
-          <p className="mt-1 text-sm text-[#716d64]">
-            {grapes || "Grape not identified"}
-            {label.vintage ? ` · ${label.vintage}` : ""}
-          </p>
+          {subtitle && <p className="mt-1 text-sm text-[#716d64]">{subtitle}</p>}
         </div>
         <span className="shrink-0 rounded-full bg-[#f3e5dc] px-3 py-1 text-xs text-[#9b5b3d]">
           {refining ? "Refining price…" : "Analyzed"}
@@ -861,48 +901,22 @@ function ResultCard({ data, refining }: { data: ApiResult; refining?: boolean })
       </div>
 
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        {[
-          ["Region", regionDisplay],
-          ["Alcohol", data.abv != null ? `${data.abv}% ABV` : "—"],
-          ["Price", formatPrice(price)],
-          ["Drink window", formatDrinkWindow(dw)],
-        ].map(([key, value]) => (
-          <div key={key} className="rounded-2xl bg-[#f7f5f0] p-3">
-            <p className="text-[10px] uppercase tracking-wider text-[#9b958b]">{key}</p>
-            <p className="mt-2 text-sm font-medium">{value}</p>
+        {pills.map((pill) => (
+          <div key={pill.label} className="rounded-2xl bg-[#f7f5f0] p-3">
+            <p className="text-[10px] uppercase tracking-wider text-[#9b958b]">{pill.label}</p>
+            <p className="mt-2 text-sm font-medium">{pill.value}</p>
+            {pill.subtext && <p className="mt-0.5 text-[11px] text-[#9b5b3d]">{pill.subtext}</p>}
           </div>
         ))}
       </div>
 
-      {(dw?.decant || dw?.peakFrom || price.note) && (
-        <div className="mt-4 space-y-1 text-xs leading-5 text-[#716d64]">
-          {dw?.peakFrom && dw?.peakTo && (
-            <p>
-              <span className="font-semibold text-[#27251f]">Peak:</span> {dw.peakFrom}–{dw.peakTo}
-            </p>
-          )}
-          {dw?.decant && (
-            <p>
-              <span className="font-semibold text-[#27251f]">Decant:</span> {dw.decant}
-            </p>
-          )}
-          {price.note && <p className="text-[#898277]">{price.note}</p>}
+      {dw?.decant && (
+        <div className="mt-4 text-xs leading-5 text-[#716d64]">
+          <p>
+            <span className="font-semibold text-[#27251f]">Decant:</span> {dw.decant}
+          </p>
         </div>
       )}
-
-      <div className="mt-6 border-t border-[#eee9e1] pt-5">
-        <p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#9b5b3d]">
-          WSET 2 tasting notes
-        </p>
-        <div className="mt-4 grid grid-cols-2 gap-x-6 gap-y-4 text-sm leading-6 text-[#716d64]">
-          {fields.map(([key, value]) => (
-            <div key={key}>
-              <p className="text-xs font-semibold uppercase tracking-wider text-[#9b958b]">{key}</p>
-              <p className="mt-1">{value || "—"}</p>
-            </div>
-          ))}
-        </div>
-      </div>
 
       {aromaGroups.length > 0 && (
         <div className="mt-6 border-t border-[#eee9e1] pt-5">
@@ -930,6 +944,20 @@ function ResultCard({ data, refining }: { data: ApiResult; refining?: boolean })
           </div>
         </div>
       )}
+
+      <div className="mt-6 border-t border-[#eee9e1] pt-5">
+        <p className="text-xs font-semibold uppercase tracking-[0.18em] text-[#9b5b3d]">
+          WSET 2 tasting notes
+        </p>
+        <div className="mt-4 grid grid-cols-2 gap-x-6 gap-y-4 text-sm leading-6 text-[#716d64]">
+          {fields.map(([key, value]) => (
+            <div key={key}>
+              <p className="text-xs font-semibold uppercase tracking-wider text-[#9b958b]">{key}</p>
+              <p className="mt-1">{value || "—"}</p>
+            </div>
+          ))}
+        </div>
+      </div>
 
       {sources.length > 0 && (
         <div className="mt-6 border-t border-[#eee9e1] pt-5">

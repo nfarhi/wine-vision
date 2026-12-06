@@ -168,13 +168,13 @@ For colour, use WSET Level 2 colour terms: white (lemon, gold, amber, brown); re
 For noseIntensity use light, medium or pronounced. For alcohol use low, medium or high; also return numeric percentage in abv when known.
 Keep tasting notes succinct. Include 'aromasAndFlavours' (primary/secondary/tertiary).
 Provide grapes as [{ variety, percent|null }] summing ≈100 when known.
-If web evidence is provided, extract numeric retail priceEstimate.low and priceEstimate.high from the evidence (prefer GBP; if evidence is in USD/EUR, either convert to approximate GBP or set currency accordingly), set drinkWindow (with one-line decant note), and include 0-5 'sources' (title+url).`;
+If web evidence is provided, extract numeric retail priceEstimate.low and priceEstimate.high from the evidence always converted to GBP (set currency to "GBP"), set drinkWindow (with one-line decant note), and include 0-5 'sources' (title+url).`;
 
 const SYSTEM_PROMPT_GROUNDED_PATCH = `You are a sommelier grounding wine retail price and drink window in provided web evidence.
 Return ONLY valid JSON matching this compact patch schema (do NOT repeat other fields):
 ${PATCH_SCHEMA_STR}
-Extract numeric retail priceEstimate.low and priceEstimate.high directly from the evidence whenever prices appear (prefer GBP; if evidence is in USD or EUR, convert to approximate GBP or set currency to "USD"/"EUR" to match).
-Set confidence="high" for an exact vintage match, "medium" for a nearby vintage or single retailer, and "low" only if no retail price was found (explain briefly in priceEstimate.note).
+Extract numeric retail priceEstimate.low and priceEstimate.high directly from the evidence whenever prices appear, always converting non-GBP prices (USD, EUR, etc.) to approximate GBP and setting currency to "GBP".
+Set confidence="high" for an exact vintage match, "medium" for a nearby vintage or single retailer, and "low" for a rough estimate or if no retail price was found.
 Also refine drinkWindow + one-line decant recommendation, and include 0-5 'sources' (title+url) actually used.`;
 
 async function runTavilySearch(
