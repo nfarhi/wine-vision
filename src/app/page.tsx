@@ -538,7 +538,7 @@ export default function Page() {
   return (
     <main className="min-h-screen bg-[#f7f5f0] text-[#27251f]">
       <div className="mx-auto max-w-6xl px-5 py-8 sm:px-8 lg:py-12">
-        <header className="mb-10 flex items-end justify-between gap-6">
+        <header className="mb-10 flex flex-col items-start justify-between gap-4 sm:flex-row sm:items-end sm:gap-6">
           <div>
             <p className="mb-3 text-xs font-semibold uppercase tracking-[0.28em] text-[#9b5b3d]">
               Cellar notes
@@ -549,7 +549,7 @@ export default function Page() {
               indicative retail value.
             </p>
           </div>
-          <div className="hidden items-center gap-2.5 rounded-full border border-[#ddd7cc] bg-white px-4 py-2 text-xs text-[#716d64] sm:flex">
+          <div className="inline-flex items-center gap-2.5 rounded-full border border-[#ddd7cc] bg-white px-4 py-2 text-xs text-[#716d64]">
             <span>
               {history.length} {history.length === 1 ? "bottle" : "bottles"} logged
             </span>
