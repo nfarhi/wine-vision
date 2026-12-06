@@ -5,11 +5,17 @@ import { createHash } from "node:crypto";
 import { Buffer } from "node:buffer";
 import { NextResponse } from "next/server";
 import OpenAI from "openai";
+import { getCachedEntry, normalizeWineKey, setCachedEntry } from "@/lib/cache";
 
 type GrapePart = { variety: string; percent: number | null };
 type EvidenceItem = { title: string; url: string; snippet: string };
 
 type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high";
+
+function parsePositiveInt(raw: string | undefined, fallback: number): number {
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : fallback;
+}
 
 const MODEL = process.env.OPENAI_MODEL || "gpt-6-luna";
 const GROUNDING_MODEL = process.env.OPENAI_GROUNDING_MODEL || MODEL;
@@ -18,8 +24,11 @@ const STAGE1_REASONING_EFFORT = (process.env.OPENAI_STAGE1_REASONING_EFFORT ||
 const GROUNDING_REASONING_EFFORT = (process.env.OPENAI_GROUNDING_REASONING_EFFORT ||
   "none") as ReasoningEffort;
 const TAVILY_TIMEOUT_MS = 4500;
-const CACHE_TTL_MS = 30 * 60 * 1000;
-const CACHE_MAX_ENTRIES = 100;
+const DEFAULT_CACHE_TTL_SECONDS = parsePositiveInt(
+  process.env.CACHE_TTL_SECONDS,
+  24 * 60 * 60
+);
+const UNPRICED_CACHE_TTL_SECONDS = 5 * 60;
 
 const PRICE_DOMAINS = [
   "wine-searcher.com",
@@ -40,7 +49,6 @@ const PRICE_SIGNAL_RE =
   /([£$€]\s*\d[\d,]*(?:\.\d{1,2})?|\b(?:GBP|USD|EUR)\s*\d[\d,]*|\d[\d,]*\s*(?:GBP|USD|EUR)\b|\bprice\b[^.\n]{0,25}\d{2,})/i;
 
 let cachedClient: { apiKey: string; client: OpenAI } | null = null;
-const responseCache = new Map<string, { expiresAt: number; data: Record<string, unknown> }>();
 
 function getOpenAIClient(apiKey: string): OpenAI {
   if (cachedClient && cachedClient.apiKey === apiKey) {
@@ -51,22 +59,48 @@ function getOpenAIClient(apiKey: string): OpenAI {
   return client;
 }
 
-function getCached(key: string): Record<string, unknown> | null {
-  const entry = responseCache.get(key);
-  if (!entry) return null;
-  if (Date.now() > entry.expiresAt) {
-    responseCache.delete(key);
-    return null;
-  }
-  return entry.data;
+function hasEstimatedPrice(data: Record<string, unknown>): boolean {
+  const pe = data.priceEstimate as Record<string, unknown> | null | undefined;
+  return pe != null && typeof pe === "object" && (pe.low != null || pe.high != null);
 }
 
-function setCached(key: string, data: Record<string, unknown>) {
-  if (responseCache.size >= CACHE_MAX_ENTRIES) {
-    const oldestKey = responseCache.keys().next().value;
-    if (oldestKey) responseCache.delete(oldestKey);
+function buildCanonicalWineKey(data: Record<string, unknown>): string {
+  const normalized = normalizeWineKey(buildTermsFromLabel(data).exact);
+  return normalized ? `wine:${normalized}` : "";
+}
+
+function mergeCachedPricing(
+  stage1: Record<string, unknown>,
+  cached: Record<string, unknown>
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...stage1 };
+  if (
+    cached.drinkWindow &&
+    typeof cached.drinkWindow === "object" &&
+    !Array.isArray(cached.drinkWindow)
+  ) {
+    merged.drinkWindow = cached.drinkWindow;
   }
-  responseCache.set(key, { expiresAt: Date.now() + CACHE_TTL_MS, data });
+  if (
+    cached.priceEstimate &&
+    typeof cached.priceEstimate === "object" &&
+    !Array.isArray(cached.priceEstimate)
+  ) {
+    merged.priceEstimate = cached.priceEstimate;
+  }
+  if (Array.isArray(cached.sources) && cached.sources.length > 0) {
+    merged.sources = cached.sources;
+  }
+  return merged;
+}
+
+async function cacheAnalysisResult(
+  primaryKeys: string[],
+  data: Record<string, unknown>
+): Promise<void> {
+  const keys = [...primaryKeys, buildCanonicalWineKey(data)].filter(Boolean);
+  const ttl = hasEstimatedPrice(data) ? DEFAULT_CACHE_TTL_SECONDS : UNPRICED_CACHE_TTL_SECONDS;
+  await setCachedEntry(keys, data, ttl);
 }
 
 const jsonSchema = {
@@ -363,22 +397,34 @@ export async function POST(req: Request) {
     const openai = getOpenAIClient(apiKey);
 
     let imageBuffer: Buffer | null = null;
-    let cacheKey: string;
+    let imgKey = "";
+    let normalizedName = "";
+    let initialKeys: string[];
     if (uploadedFile) {
       imageBuffer = Buffer.from(await uploadedFile.arrayBuffer());
-      cacheKey = `img:${createHash("sha256").update(imageBuffer).digest("hex")}`;
+      imgKey = `img:${createHash("sha256").update(imageBuffer).digest("hex")}`;
+      initialKeys = [imgKey];
     } else {
-      cacheKey = `name:${wineName.toLowerCase().replace(/\s+/g, " ")}`;
+      normalizedName = normalizeWineKey(wineName);
+      initialKeys = normalizedName ? [`name:${normalizedName}`, `wine:${normalizedName}`] : [];
     }
 
-    const cached = getCached(cacheKey);
+    const cached = await getCachedEntry(initialKeys);
     if (cached) {
+      const cacheHeader = `HIT-${cached.source.toUpperCase()}`;
       if (wantsStream) {
-        return new Response(`${JSON.stringify({ type: "final", data: cached })}\n`, {
-          headers: { "Content-Type": "application/x-ndjson", "Cache-Control": "no-store" },
+        return new Response(`${JSON.stringify({ type: "final", data: cached.data })}\n`, {
+          headers: {
+            "Content-Type": "application/x-ndjson",
+            "Cache-Control": "no-store",
+            "X-Cache": cacheHeader,
+          },
         });
       }
-      return NextResponse.json({ ok: true, data: cached });
+      return NextResponse.json(
+        { ok: true, data: cached.data },
+        { headers: { "X-Cache": cacheHeader } }
+      );
     }
 
     // Fast path for typed wine names: run the price search loop first
@@ -416,13 +462,17 @@ export async function POST(req: Request) {
         parsed.sources = evidence.slice(0, 5).map((e) => ({ title: e.title, url: e.url }));
       }
 
-      setCached(cacheKey, parsed);
+      await cacheAnalysisResult(normalizedName ? [`name:${normalizedName}`] : [], parsed);
       if (wantsStream) {
         return new Response(`${JSON.stringify({ type: "final", data: parsed })}\n`, {
-          headers: { "Content-Type": "application/x-ndjson", "Cache-Control": "no-store" },
+          headers: {
+            "Content-Type": "application/x-ndjson",
+            "Cache-Control": "no-store",
+            "X-Cache": "MISS",
+          },
         });
       }
-      return NextResponse.json({ ok: true, data: parsed });
+      return NextResponse.json({ ok: true, data: parsed }, { headers: { "X-Cache": "MISS" } });
     }
 
     // Image path: run Vision stage 1, stream partial result immediately when supported,
@@ -470,11 +520,22 @@ export async function POST(req: Request) {
           try {
             const parsed1 = await runVisionStage();
             const terms = buildTermsFromLabel(parsed1);
+            const canonicalKey = buildCanonicalWineKey(parsed1);
+            const canonicalHit = canonicalKey ? await getCachedEntry([canonicalKey]) : null;
+
+            if (canonicalHit && (hasEstimatedPrice(canonicalHit.data) || !tavilyKey)) {
+              const merged = mergeCachedPricing(parsed1, canonicalHit.data);
+              send({ type: "final", data: merged });
+              const ttl = hasEstimatedPrice(merged)
+                ? DEFAULT_CACHE_TTL_SECONDS
+                : UNPRICED_CACHE_TTL_SECONDS;
+              await setCachedEntry([imgKey], merged, ttl);
+              return;
+            }
 
             if (!tavilyKey || !terms.exact) {
-              setCached(cacheKey, parsed1);
               send({ type: "final", data: parsed1 });
-              controller.close();
+              await cacheAnalysisResult([imgKey], parsed1);
               return;
             }
 
@@ -485,8 +546,8 @@ export async function POST(req: Request) {
             const finalData =
               evidence.length > 0 ? await groundWithPatch(openai, parsed1, evidence) : parsed1;
 
-            setCached(cacheKey, finalData);
             send({ type: "final", data: finalData });
+            await cacheAnalysisResult([imgKey], finalData);
           } catch (err: unknown) {
             const message = err instanceof Error ? err.message : "Unexpected error";
             send({ type: "error", error: message });
@@ -500,18 +561,37 @@ export async function POST(req: Request) {
         headers: {
           "Content-Type": "application/x-ndjson",
           "Cache-Control": "no-store",
+          "X-Cache": "MISS",
         },
       });
     }
 
     const parsed1 = await runVisionStage();
     const terms = buildTermsFromLabel(parsed1);
-    const evidence = await fetchPriceEvidenceLoop(terms.exact, terms.broad, tavilyKey);
+    const canonicalKey = buildCanonicalWineKey(parsed1);
+    const canonicalHit = canonicalKey ? await getCachedEntry([canonicalKey]) : null;
+
+    if (canonicalHit && (hasEstimatedPrice(canonicalHit.data) || !tavilyKey)) {
+      const merged = mergeCachedPricing(parsed1, canonicalHit.data);
+      const ttl = hasEstimatedPrice(merged)
+        ? DEFAULT_CACHE_TTL_SECONDS
+        : UNPRICED_CACHE_TTL_SECONDS;
+      await setCachedEntry([imgKey], merged, ttl);
+      return NextResponse.json(
+        { ok: true, data: merged },
+        { headers: { "X-Cache": `HIT-${canonicalHit.source.toUpperCase()}-PRICE` } }
+      );
+    }
+
+    const evidence =
+      tavilyKey && terms.exact
+        ? await fetchPriceEvidenceLoop(terms.exact, terms.broad, tavilyKey)
+        : [];
     const finalData =
       evidence.length > 0 ? await groundWithPatch(openai, parsed1, evidence) : parsed1;
 
-    setCached(cacheKey, finalData);
-    return NextResponse.json({ ok: true, data: finalData });
+    await cacheAnalysisResult([imgKey], finalData);
+    return NextResponse.json({ ok: true, data: finalData }, { headers: { "X-Cache": "MISS" } });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : "Unexpected error";
     return NextResponse.json({ error: message }, { status: 500 });

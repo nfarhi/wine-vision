@@ -267,6 +267,7 @@ export default function Page() {
           } else if (chunk.type === "final") {
             setResult(chunk.data);
             setRefining(false);
+            setLoading(false);
             upsertHistoryRecord(recordId, chunk.data, thumbnail);
           }
         };
