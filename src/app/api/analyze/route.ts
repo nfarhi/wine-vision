@@ -152,6 +152,32 @@ async function fetchTavilyEvidence(query: string, tavilyKey?: string): Promise<E
   }
 }
 
+async function createJsonCompletion(
+  openai: OpenAI,
+  model: string,
+  messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[]
+): Promise<string> {
+  try {
+    const res = await openai.chat.completions.create({
+      model,
+      messages,
+      response_format: { type: "json_object" },
+    });
+    const msg = res.choices?.[0]?.message;
+    if (msg?.refusal) throw new Error(`Model refused request: ${msg.refusal}`);
+    return msg?.content || "";
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : "";
+    if (/response_format/i.test(msg)) {
+      const res = await openai.chat.completions.create({ model, messages });
+      const fallbackMsg = res.choices?.[0]?.message;
+      if (fallbackMsg?.refusal) throw new Error(`Model refused request: ${fallbackMsg.refusal}`);
+      return fallbackMsg?.content || "";
+    }
+    throw err;
+  }
+}
+
 async function groundWithPatch(
   openai: OpenAI,
   parsed1: Record<string, unknown>,
@@ -166,19 +192,15 @@ async function groundWithPatch(
     })}\n` +
     `Web evidence:\n${JSON.stringify(evidence)}`;
 
-  const grounded = await openai.chat.completions.create({
-    model: GROUNDING_MODEL,
-    messages: [
-      { role: "system", content: SYSTEM_PROMPT_GROUNDED_PATCH },
-      { role: "user", content: userPrompt },
-    ],
-  });
+  const raw2 = await createJsonCompletion(openai, GROUNDING_MODEL, [
+    { role: "system", content: SYSTEM_PROMPT_GROUNDED_PATCH },
+    { role: "user", content: userPrompt },
+  ]);
 
-  const raw2 = grounded.choices?.[0]?.message?.content || "{}";
   const finalData: Record<string, unknown> = { ...parsed1 };
 
-  try {
-    const patch = JSON.parse(stripCodeFences(raw2)) as Record<string, unknown>;
+  const patch = parseModelJson(raw2);
+  if (patch) {
     if (patch.drinkWindow && typeof patch.drinkWindow === "object") {
       finalData.drinkWindow = patch.drinkWindow;
     }
@@ -188,7 +210,7 @@ async function groundWithPatch(
     if (Array.isArray(patch.sources) && patch.sources.length > 0) {
       finalData.sources = patch.sources;
     }
-  } catch {
+  } else {
     const priceEstimate = { ...((finalData.priceEstimate ?? {}) as Record<string, unknown>) };
     priceEstimate.note = `${String(priceEstimate.note || "").trim()} (Grounding step failed to parse JSON; prices may be less reliable.)`.trim();
     finalData.priceEstimate = priceEstimate;
@@ -254,21 +276,16 @@ export async function POST(req: Request) {
         evidence.length > 0 ? `\nWeb evidence:\n${JSON.stringify(evidence)}` : "";
       const userPrompt = `Identify the wine named "${wineName}" and fill this JSON schema exactly:${evidenceBlock}\nSchema:\n${JSON_SCHEMA_STR}`;
 
-      const completion = await openai.chat.completions.create({
-        model: MODEL,
-        messages: [
-          { role: "system", content: SYSTEM_PROMPT_VISION },
-          { role: "user", content: userPrompt },
-        ],
-      });
+      const raw = await createJsonCompletion(openai, MODEL, [
+        { role: "system", content: SYSTEM_PROMPT_VISION },
+        { role: "user", content: userPrompt },
+      ]);
 
-      const raw = completion.choices?.[0]?.message?.content || "{}";
-      let parsed: Record<string, unknown>;
-      try {
-        parsed = JSON.parse(stripCodeFences(raw));
-      } catch {
+      const parsed = parseModelJson(raw);
+      if (!parsed) {
+        const preview = raw.replace(/\s+/g, " ").trim().slice(0, 160);
         return NextResponse.json(
-          { error: "Model returned non-JSON in stage 1", raw },
+          { error: `Model returned non-JSON in stage 1${preview ? `: ${preview}` : ""}`, raw },
           { status: 502 }
         );
       }
@@ -296,31 +313,28 @@ export async function POST(req: Request) {
     const userPrompt1 = `Identify the wine from this label image and fill this JSON schema exactly:\n${JSON_SCHEMA_STR}`;
 
     const runVisionStage = async (): Promise<Record<string, unknown>> => {
-      const vision = await openai.chat.completions.create({
-        model: MODEL,
-        messages: [
-          { role: "system", content: SYSTEM_PROMPT_VISION },
-          {
-            role: "user",
-            content: [
-              { type: "text", text: userPrompt1 },
-              {
-                type: "image_url",
-                image_url: {
-                  url: `data:${mimeType};base64,${base64}`,
-                },
+      const raw1 = await createJsonCompletion(openai, MODEL, [
+        { role: "system", content: SYSTEM_PROMPT_VISION },
+        {
+          role: "user",
+          content: [
+            { type: "text", text: userPrompt1 },
+            {
+              type: "image_url",
+              image_url: {
+                url: `data:${mimeType};base64,${base64}`,
               },
-            ],
-          },
-        ],
-      });
+            },
+          ],
+        },
+      ]);
 
-      const raw1 = vision.choices?.[0]?.message?.content || "{}";
-      try {
-        return JSON.parse(stripCodeFences(raw1));
-      } catch {
-        throw new Error("Model returned non-JSON in stage 1");
+      const parsed = parseModelJson(raw1);
+      if (!parsed) {
+        const preview = raw1.replace(/\s+/g, " ").trim().slice(0, 160);
+        throw new Error(`Model returned non-JSON in stage 1${preview ? `: ${preview}` : ""}`);
       }
+      return parsed;
     };
 
     if (wantsStream) {
@@ -380,8 +394,33 @@ export async function POST(req: Request) {
   }
 }
 
-function stripCodeFences(s: string) {
-  return s.replace(/^```(json)?/i, "").replace(/```$/i, "").trim();
+function parseModelJson(raw: string): Record<string, unknown> | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  const candidates: string[] = [trimmed];
+
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced?.[1]) candidates.push(fenced[1].trim());
+
+  const firstBrace = trimmed.indexOf("{");
+  const lastBrace = trimmed.lastIndexOf("}");
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    candidates.push(trimmed.slice(firstBrace, lastBrace + 1));
+  }
+
+  for (const candidate of candidates) {
+    try {
+      const parsed = JSON.parse(candidate);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  return null;
 }
 
 function buildRetailQuery(terms: string): string {
