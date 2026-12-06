@@ -9,8 +9,14 @@ import OpenAI from "openai";
 type GrapePart = { variety: string; percent: number | null };
 type EvidenceItem = { title: string; url: string; snippet: string };
 
+type ReasoningEffort = "none" | "minimal" | "low" | "medium" | "high";
+
 const MODEL = process.env.OPENAI_MODEL || "gpt-6-luna";
 const GROUNDING_MODEL = process.env.OPENAI_GROUNDING_MODEL || MODEL;
+const STAGE1_REASONING_EFFORT = (process.env.OPENAI_STAGE1_REASONING_EFFORT ||
+  "low") as ReasoningEffort;
+const GROUNDING_REASONING_EFFORT = (process.env.OPENAI_GROUNDING_REASONING_EFFORT ||
+  "none") as ReasoningEffort;
 const TAVILY_TIMEOUT_MS = 4500;
 const CACHE_TTL_MS = 30 * 60 * 1000;
 const CACHE_MAX_ENTRIES = 100;
@@ -246,21 +252,32 @@ async function fetchPriceEvidenceLoop(
 async function createJsonCompletion(
   openai: OpenAI,
   model: string,
-  messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[]
+  messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[],
+  reasoningEffort?: ReasoningEffort
 ): Promise<string> {
+  const effortParam = reasoningEffort
+    ? ({ reasoning_effort: reasoningEffort } as Record<string, unknown>)
+    : {};
+
   try {
     const res = await openai.chat.completions.create({
       model,
       messages,
       response_format: { type: "json_object" },
+      ...effortParam,
     });
     const msg = res.choices?.[0]?.message;
     if (msg?.refusal) throw new Error(`Model refused request: ${msg.refusal}`);
     return msg?.content || "";
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : "";
-    if (/response_format/i.test(msg)) {
-      const res = await openai.chat.completions.create({ model, messages });
+    if (/response_format|reasoning_effort/i.test(msg)) {
+      const res = await openai.chat.completions.create({
+        model,
+        messages,
+        ...(/reasoning_effort/i.test(msg) ? {} : effortParam),
+        ...(/response_format/i.test(msg) ? {} : { response_format: { type: "json_object" } }),
+      });
       const fallbackMsg = res.choices?.[0]?.message;
       if (fallbackMsg?.refusal) throw new Error(`Model refused request: ${fallbackMsg.refusal}`);
       return fallbackMsg?.content || "";
@@ -283,10 +300,15 @@ async function groundWithPatch(
     })}\n` +
     `Web evidence:\n${JSON.stringify(evidence)}`;
 
-  const raw2 = await createJsonCompletion(openai, GROUNDING_MODEL, [
-    { role: "system", content: SYSTEM_PROMPT_GROUNDED_PATCH },
-    { role: "user", content: userPrompt },
-  ]);
+  const raw2 = await createJsonCompletion(
+    openai,
+    GROUNDING_MODEL,
+    [
+      { role: "system", content: SYSTEM_PROMPT_GROUNDED_PATCH },
+      { role: "user", content: userPrompt },
+    ],
+    GROUNDING_REASONING_EFFORT
+  );
 
   const finalData: Record<string, unknown> = { ...parsed1 };
 
@@ -368,10 +390,15 @@ export async function POST(req: Request) {
         evidence.length > 0 ? `\nWeb evidence:\n${JSON.stringify(evidence)}` : "";
       const userPrompt = `Identify the wine named "${wineName}" and fill this JSON schema exactly:${evidenceBlock}\nSchema:\n${JSON_SCHEMA_STR}`;
 
-      const raw = await createJsonCompletion(openai, MODEL, [
-        { role: "system", content: SYSTEM_PROMPT_VISION },
-        { role: "user", content: userPrompt },
-      ]);
+      const raw = await createJsonCompletion(
+        openai,
+        MODEL,
+        [
+          { role: "system", content: SYSTEM_PROMPT_VISION },
+          { role: "user", content: userPrompt },
+        ],
+        STAGE1_REASONING_EFFORT
+      );
 
       const parsed = parseModelJson(raw);
       if (!parsed) {
@@ -405,21 +432,26 @@ export async function POST(req: Request) {
     const userPrompt1 = `Identify the wine from this label image and fill this JSON schema exactly:\n${JSON_SCHEMA_STR}`;
 
     const runVisionStage = async (): Promise<Record<string, unknown>> => {
-      const raw1 = await createJsonCompletion(openai, MODEL, [
-        { role: "system", content: SYSTEM_PROMPT_VISION },
-        {
-          role: "user",
-          content: [
-            { type: "text", text: userPrompt1 },
-            {
-              type: "image_url",
-              image_url: {
-                url: `data:${mimeType};base64,${base64}`,
+      const raw1 = await createJsonCompletion(
+        openai,
+        MODEL,
+        [
+          { role: "system", content: SYSTEM_PROMPT_VISION },
+          {
+            role: "user",
+            content: [
+              { type: "text", text: userPrompt1 },
+              {
+                type: "image_url",
+                image_url: {
+                  url: `data:${mimeType};base64,${base64}`,
+                },
               },
-            },
-          ],
-        },
-      ]);
+            ],
+          },
+        ],
+        STAGE1_REASONING_EFFORT
+      );
 
       const parsed = parseModelJson(raw1);
       if (!parsed) {
